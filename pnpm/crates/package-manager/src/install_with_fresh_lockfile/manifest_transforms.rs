@@ -103,6 +103,31 @@ pub(super) fn build_manifest_transforms(
     })
 }
 
+/// `manifest` as a fresh resolution in `lockfile_dir` reads it, before any
+/// pnpmfile hook.
+pub(crate) fn effective_importer_manifest(
+    config: &Config,
+    catalogs: &Catalogs,
+    lockfile_dir: &Path,
+    manifest: &PackageManifest,
+) -> Result<PackageManifest, InstallWithFreshLockfileError> {
+    let importers = BTreeMap::from([(String::new(), manifest)]);
+    let deploy_manifest_hook = false;
+    let overrides_root_dir = None;
+    let transforms = build_manifest_transforms(
+        config,
+        catalogs,
+        lockfile_dir,
+        &importers,
+        deploy_manifest_hook,
+        overrides_root_dir,
+    )?;
+    Ok(transforms.effective_importer_manifests
+        .into_values()
+        .next()
+        .unwrap_or_else(|| manifest.clone()))
+}
+
 /// The manifests a `--no-save` run writes the lockfile's importer specifiers
 /// from, rewritten through `pnpm.overrides` the way the resolve's own
 /// manifests are. The frozen-lockfile gate applies the same overrides to
@@ -132,6 +157,25 @@ pub(crate) fn resolver_manifest_hooks(
     versions_overrider: Option<Arc<VersionsOverrider>>,
 ) -> Result<ManifestHooks, InvalidPackageExtensionSelector> {
     Ok(ImporterTransforms::new(config, versions_overrider, false)?.into_hooks())
+}
+
+/// What a fresh resolution in `lockfile_dir` applies to the manifest of each
+/// dependency, for a command that predicts what the resolution picks.
+pub fn dependency_manifest_hooks(
+    config: &Config,
+    catalogs: &Catalogs,
+    lockfile_dir: &Path,
+    pnpmfile_hook: Option<Arc<dyn pnpm_hooks::PnpmfileHooks>>,
+) -> Result<pnpm_resolving_deps_resolver::ManifestTransformHooks, InstallWithFreshLockfileError> {
+    let overrider = parse_config_overrides(config, catalogs)?
+        .map(|parsed| {
+            VersionsOverrider::new(&parsed, config.root_project_manifest_dir(lockfile_dir))
+                .with_catalogs(catalogs)
+        })
+        .map(Arc::new);
+    Ok(resolver_manifest_hooks(config, overrider)
+        .map_err(InstallWithFreshLockfileError::InvalidPackageExtensionSelector)?
+        .with_pnpmfile(pnpmfile_hook))
 }
 
 /// Everything that rewrites an importer's manifest before the resolve reads

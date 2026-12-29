@@ -28,7 +28,7 @@ use pnpm_resolving_resolver_base::ResolutionPolicyViolation;
 use pnpm_workspace_manifest_writer::{
     UpdateWorkspaceManifestError,
     UpdateWorkspaceManifestOptions,
-    update_workspace_manifest,
+    update_workspace_manifest_with_pruned_exclusions,
 };
 
 use pnpm_resolving_npm_resolver::MINIMUM_RELEASE_AGE_VIOLATION_CODE;
@@ -36,15 +36,15 @@ use pnpm_resolving_npm_resolver::MINIMUM_RELEASE_AGE_VIOLATION_CODE;
 #[derive(Debug, Display, Error, Diagnostic)]
 pub enum MinimumReleaseAgeError {
     #[display(
-        "minimumReleaseAgeStrict cannot be combined with --no-save: approval would require writing to minimumReleaseAgeExclude in pnpm-workspace.yaml, which --no-save prevents."
+        "minimumReleaseAgeStrict cannot be combined with --no-save: approval would require writing to minimumReleaseAgeExclude in pnpm-workspace.yaml, which --no-save prevents.\n{violations}"
     )]
     #[diagnostic(
         code(ERR_PNPM_STRICT_MIN_RELEASE_AGE_REQUIRES_SAVE),
         help(
-            "Drop --no-save so the exclude list can be persisted, or set minimumReleaseAgeStrict: false."
+            "Drop --no-save so the exclude list can be persisted, add these picks to minimumReleaseAgeExclude, or set minimumReleaseAgeStrict: false."
         )
     )]
-    StrictRequiresSave,
+    StrictRequiresSave { violations: String },
 
     #[diagnostic(
         code(ERR_PNPM_NO_MATURE_MATCHING_VERSION),
@@ -182,13 +182,13 @@ where
     }
 
     if policy_excludes == PolicyExcludes::Forbidden {
-        return Err(MinimumReleaseAgeError::StrictRequiresSave);
+        let violations = format_violation_error(&immature);
+        return Err(MinimumReleaseAgeError::StrictRequiresSave { violations });
     }
 
     if !can_prompt {
-        return Err(MinimumReleaseAgeError::NoMatureMatchingVersion {
-            message: format_violation_error(&immature),
-        });
+        let message = format_violation_error(&immature);
+        return Err(MinimumReleaseAgeError::NoMatureMatchingVersion { message });
     }
 
     let message = format_prompt(&immature);
@@ -244,7 +244,7 @@ fn write_and_report_excludes<ReporterImpl: Reporter>(
     added: &[String],
     mode: ExcludeReportMode,
 ) -> Result<(), MinimumReleaseAgeError> {
-    update_workspace_manifest(
+    let edits = update_workspace_manifest_with_pruned_exclusions(
         workspace_dir,
         &UpdateWorkspaceManifestOptions {
             added_minimum_release_age_excludes: added,
@@ -255,7 +255,20 @@ fn write_and_report_excludes<ReporterImpl: Reporter>(
 
     let count = added.len();
     let entry_word = if count == 1 { "entry" } else { "entries" };
+    let mut level = LogLevel::Info;
     let message = match mode {
+        ExcludeReportMode::Loose if edits.added_to_age_policy => {
+            level = LogLevel::Warn;
+            format!(
+                "Added {count} {entry_word} to agePolicy.exclude in the workspace configuration because no matching release was old enough.\n  {}",
+                added.join("\n  "),
+            )
+        }
+        ExcludeReportMode::ApprovedAtPrompt if edits.added_to_age_policy => {
+            format!(
+                "Added {count} {entry_word} to agePolicy.exclude in the workspace configuration (approved at the prompt)",
+            )
+        }
         ExcludeReportMode::Loose => format!(
             "Added {count} {entry_word} to minimumReleaseAgeExclude in pnpm-workspace.yaml (set minimumReleaseAgeStrict to true to gate these updates with a prompt):\n  {}",
             added.join("\n  "),
@@ -266,7 +279,7 @@ fn write_and_report_excludes<ReporterImpl: Reporter>(
     };
 
     ReporterImpl::emit(&LogEvent::Pnpm(PnpmLog {
-        level: LogLevel::Info,
+        level,
         message,
         prefix: workspace_dir.to_string_lossy().into_owned(),
     }));

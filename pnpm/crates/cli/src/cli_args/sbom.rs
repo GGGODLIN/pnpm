@@ -18,12 +18,20 @@ use cyclonedx::{
     serialize_cyclonedx,
 };
 use installed_layouts::InstalledLayouts;
+use license_texts::{
+    LicenseText,
+    LicenseTextMode,
+};
 use metadata::{
     sanitize_package_name,
     sanitize_path_segment,
 };
 use miette::WrapErr;
-use pnpm_lockfile::Lockfile;
+use pnpm_lockfile::{
+    Lockfile,
+    PeerSatisfactionEdges,
+    PkgNameVerPeer,
+};
 use pnpm_package_manager::{
     importer_root_dir,
     validate_importer_id,
@@ -36,6 +44,7 @@ use std::{
         PathBuf,
     },
 };
+use tools::PlatformDownload;
 use workspace::{
     merged_dedicated_lockfile_state,
     select_importer_ids,
@@ -101,6 +110,11 @@ pub struct SbomDocumentArgs {
     /// SBOM supplier name (`CycloneDX` `metadata.supplier`).
     #[clap(long = "sbom-supplier")]
     pub supplier: Option<String>,
+    /// Attach the license texts found in each installed package as
+    /// `CycloneDX` license evidence. Only valid with
+    /// `--sbom-format cyclonedx`.
+    #[clap(long)]
+    pub gather_license_texts: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -139,6 +153,30 @@ impl SbomArgs {
     }
 }
 
+/// The lockfile importer the report's root component describes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RootImporterId<'a>(&'a str);
+
+/// Identifies a component within the document: its purl for a project or an npm
+/// package. A tool has its lockfile key, since several tools can come from one
+/// GitHub release and so share a purl.
+#[derive(Debug, derive_more::Display, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct BomRef(String);
+
+impl BomRef {
+    fn from_purl(purl: String) -> Self {
+        Self(purl)
+    }
+
+    fn from_tool_key(key: &PkgNameVerPeer) -> Self {
+        Self(key.without_peer().to_string())
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DepType {
     DevOnly,
@@ -155,11 +193,15 @@ enum DepType {
 struct SbomComponent {
     name: String,
     version: String,
+    bom_ref: BomRef,
     purl: String,
     dep_type: DepType,
     integrity: Option<String>,
     tarball_url: Option<String>,
+    /// The downloads of a component that has one for each platform.
+    platform_downloads: Vec<PlatformDownload>,
     license: Option<String>,
+    license_texts: Vec<LicenseText>,
     description: Option<String>,
     author: Option<String>,
     homepage: Option<String>,
@@ -168,8 +210,8 @@ struct SbomComponent {
 }
 
 struct SbomRelationship {
-    from: String,
-    to: String,
+    from: BomRef,
+    to: BomRef,
 }
 
 #[cfg_attr(
@@ -213,13 +255,12 @@ impl SbomArgs {
     pub fn run(self, state: State) -> miette::Result<()> {
         let (state, dedicated_layouts) = self.merged_state(state)?;
         self.check_spec_version()?;
+        self.check_gather_license_texts()?;
 
-        let include = self.include_filter(state.config.optional);
         let authors = self.author_list();
 
         let lockfile = state.lockfile.get().wrap_err("load the lockfile")?;
         let all_importer_ids = sorted_importer_ids(lockfile);
-        let all_count = all_importer_ids.len();
         let Some(importer_ids) = select_importer_ids(&state, all_importer_ids, lockfile.is_some())?
         else {
             return Ok(());
@@ -229,24 +270,26 @@ impl SbomArgs {
             None => self.shared_layout(&state, lockfile)?,
         };
 
+        let peer_edges = lockfile
+            .map(|lockfile| {
+                PeerSatisfactionEdges::of_lockfile(lockfile, state.config.peer_edge_options())
+            })
+            .unwrap_or_default();
         if self.splits_output(&importer_ids) {
-            return self.write_split_sboms(&state, include, &authors, &importer_ids, &installed);
+            return self.write_split_sboms(
+                &state,
+                &peer_edges,
+                &authors,
+                &importer_ids,
+                &installed,
+            );
         }
-        let filter_ids: Option<Vec<&str>> =
-            (selectors_narrow_the_run(state.config) || importer_ids.len() < all_count).then(|| {
-                importer_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect()
-            });
-        let result = collect_components(
-            &state,
-            include,
-            self.document.sbom_type,
-            self.dependencies.exclude_peers,
-            filter_ids.as_deref(),
-            &installed,
-        )?;
+        let project = match importer_ids.as_slice() {
+            [id] if selectors_narrow_the_run(state.config) => Some(id.as_str()),
+            _ => None,
+        };
+        let result =
+            collect_components(&self, &state, &peer_edges, &importer_ids, project, &installed)?;
         self.write_single_sbom(&result, &self.serialize(&result, &authors, false))
     }
 
@@ -306,6 +349,14 @@ impl SbomArgs {
         }
     }
 
+    fn license_text_mode(&self) -> LicenseTextMode {
+        if self.document.gather_license_texts {
+            LicenseTextMode::Gather
+        } else {
+            LicenseTextMode::Skip
+        }
+    }
+
     /// Where the installed packages of the one lockfile live.
     fn shared_layout(
         &self,
@@ -346,6 +397,18 @@ impl SbomArgs {
         Ok(())
     }
 
+    /// `--gather-license-texts` emits `CycloneDX` license evidence, so it
+    /// applies to that format alone.
+    fn check_gather_license_texts(&self) -> miette::Result<()> {
+        if self.document.gather_license_texts && self.document.format != SbomFormat::CycloneDx {
+            return Err(miette::miette!(
+                code = "ERR_PNPM_SBOM_GATHER_LICENSE_TEXTS_UNSUPPORTED_FORMAT",
+                "The --gather-license-texts option is only supported with --sbom-format cyclonedx."
+            ));
+        }
+        Ok(())
+    }
+
     fn serialize(&self, result: &SbomResult, authors: &[String], compact: bool) -> String {
         match self.document.format {
             SbomFormat::CycloneDx => serialize_cyclonedx(&CycloneDxOpts {
@@ -365,7 +428,7 @@ impl SbomArgs {
     fn write_split_sboms(
         &self,
         state: &State,
-        include: IncludeFilter,
+        peer_edges: &PeerSatisfactionEdges,
         authors: &[String],
         importer_ids: &[String],
         installed: &InstalledLayouts,
@@ -384,13 +447,12 @@ impl SbomArgs {
         let mut files: Vec<String> = Vec::new();
         let mut written_paths: HashSet<String> = HashSet::new();
         for importer_id in importer_ids {
-            let filter = [importer_id.as_str()];
             let result = collect_components(
+                self,
                 state,
-                include,
-                self.document.sbom_type,
-                self.dependencies.exclude_peers,
-                Some(&filter),
+                peer_edges,
+                std::slice::from_ref(importer_id),
+                Some(importer_id),
                 installed,
             )?;
             // A project with no manifest of its own describes nothing.
@@ -476,8 +538,14 @@ mod installed_layouts;
 
 mod manifest_reads;
 
+mod runtime_reach;
+
 mod license;
 
+mod license_texts;
+
 mod metadata;
+
+mod tools;
 
 mod collection;

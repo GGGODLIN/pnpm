@@ -19,7 +19,7 @@ use crate::cli_args::sbom::{
         encode_purl_name,
         encode_repository_url,
         extract_bugs_url,
-        sanitize_registry_url,
+        sanitize_http_url,
         url_without_credentials,
     },
     spdx::sanitize_spdx_id,
@@ -177,8 +177,8 @@ fn build_purl_with_named_registry_adds_repository_url_qualifier() {
 }
 
 #[test]
-fn sanitize_registry_url_strips_credentials_and_rejects_malformed_urls() {
-    let sanitized = sanitize_registry_url(
+fn sanitize_http_url_strips_credentials_and_rejects_malformed_urls() {
+    let sanitized = sanitize_http_url(
         "https://some-user:some-token@npm.enterprise.example.com/team-a/?api_key=secret#frag",
     )
     .expect("valid https url");
@@ -193,7 +193,7 @@ fn sanitize_registry_url_strips_credentials_and_rejects_malformed_urls() {
         assert!(!purl.contains(secret), "secret {secret} leaked in {purl}");
     }
     assert_eq!(
-        sanitize_registry_url("https://token@npm.enterprise.example.com/team-a/").as_deref(),
+        sanitize_http_url("https://token@npm.enterprise.example.com/team-a/").as_deref(),
         Some("https://npm.enterprise.example.com/team-a/"),
     );
 
@@ -205,7 +205,7 @@ fn sanitize_registry_url_strips_credentials_and_rejects_malformed_urls() {
         "https://npm.example.com/%zz/",
         "not-a-url",
     ] {
-        assert_eq!(sanitize_registry_url(invalid), None, "expected {invalid:?} to fail closed");
+        assert_eq!(sanitize_http_url(invalid), None, "expected {invalid:?} to fail closed");
     }
 }
 
@@ -776,7 +776,6 @@ fn workspace_relationships_do_not_depend_on_importer_order() {
         WalkStores,
         walk_importer_components,
     };
-    use std::collections::HashMap;
 
     let dir = tempfile::tempdir().unwrap();
     for name in ["app", "shared"] {
@@ -804,11 +803,11 @@ snapshots:
     )
     .unwrap();
     let config = pnpm_config::Config::default();
-    let dep_types = HashMap::new();
+    let runtime = super::runtime_reach::RuntimeReach::default();
     let ctx = WalkContext {
         snapshots: lockfile.snapshots.as_ref(),
         packages: None,
-        dep_types: &dep_types,
+        runtime: &runtime,
         registries: SanitizedRegistries::new(config.registry_context()),
         installed: &super::installed_layouts::InstalledLayouts::LockfileOnly,
         transitive: TransitiveEdges { include_optional: true, skipped_peer_edges: None },
@@ -823,7 +822,8 @@ snapshots:
             optional_dependencies: true,
         },
         exclude_peers: false,
-        root_purl: "pkg:npm/root@1.0.0",
+        root_id: super::RootImporterId("."),
+        root_ref: &super::BomRef::from_purl("pkg:npm/root@1.0.0".to_string()),
         ctx: &ctx,
     };
     for (queue, parent) in [
@@ -841,7 +841,7 @@ snapshots:
         walk_importer_components(&inputs, &mut stores).unwrap();
         let parents = stores.relationships
             .iter()
-            .filter(|edge| edge.to == "pkg:npm/leaf@1.0.0")
+            .filter(|edge| edge.to.as_str() == "pkg:npm/leaf@1.0.0")
             .map(|edge| edge.from.as_str())
             .collect::<Vec<_>>();
         assert_eq!(parents, [parent]);

@@ -27,6 +27,7 @@ use crate::{
     engine_pm::{
         channel::PackageManager,
         install::{
+            EngineEnvRoot,
             InstalledEngine,
             install_engine_from_env,
             install_engine_to_store,
@@ -41,7 +42,6 @@ use pnpm_config::{
 use pnpm_env_installer::RecordedEntries;
 use std::{
     ffi::OsString,
-    path::Path,
     slice,
 };
 
@@ -211,12 +211,15 @@ async fn install_switch_target(
 /// the repair waits for a run that may write.
 async fn repair_recorded_entries(
     config: &'static Config,
-    env_root: &Path,
+    env_root: &EngineEnvRoot,
     spec: &str,
     version: &str,
     frozen_lockfile: bool,
     recorded_entries: RecordedEntries,
 ) -> miette::Result<()> {
+    let EngineEnvRoot::Project(env_root) = env_root else {
+        return Ok(());
+    };
     match recorded_entries {
         RecordedEntries::Reuse => return Ok(()),
         RecordedEntries::Resync => {}
@@ -239,7 +242,7 @@ async fn repair_recorded_entries(
 async fn install_resolved_switch_target(
     config: &'static Config,
     spec: &str,
-    env_root: &Path,
+    env_root: &EngineEnvRoot,
     frozen_lockfile: bool,
     recorded_entries: RecordedEntries,
     locked_version: Option<String>,

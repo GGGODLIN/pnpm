@@ -3,8 +3,11 @@ pub(crate) mod state_options;
 pub(crate) mod tests;
 
 pub(crate) use crate::workspace_root::configured_or_discovered_workspace_dir;
-pub use deploy_manifest::apply_deploy_manifest_hook;
 pub(crate) use deploy_manifest::apply_deploy_manifest_hook_to_arc;
+pub use deploy_manifest::{
+    apply_deploy_manifest_hook,
+    copied_link_specifier,
+};
 pub use errors::{
     InstallError,
     defer_ignored_builds,
@@ -51,12 +54,14 @@ pub(crate) use modules_state::{
     tree_may_move,
 };
 pub use run::{
+    DeployPreResolution,
     FrozenVirtualStoreClean,
     InstallExecution,
     InstallLockfilePolicy,
     MissingProjectOverrides,
     PreparedFrozenInstall,
     ResolutionInputs,
+    reconcile_deploy_lockfile,
 };
 pub(crate) use run::{
     PreparedFrozenRun,

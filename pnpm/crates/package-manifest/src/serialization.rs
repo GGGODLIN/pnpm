@@ -109,7 +109,7 @@ pub(super) fn normalize_dependency_fields(manifest: &mut Value, keep_empty: &[&s
             _ => continue,
         };
         if is_empty_object && !keep_empty.contains(&field) {
-            manifest.remove(field);
+            manifest.shift_remove(field);
         }
     }
 }
@@ -399,8 +399,6 @@ fn serialize_json5(
             return Err(PackageManifestError::Read { path: path.to_path_buf(), source });
         }
     };
-    // Parsing with the depth-bounded reader first also keeps the CST
-    // parser, which recurses without a limit, off deeply nested input.
     let original = parse_project_manifest(path, &text)?;
     let text = strip_utf8_bom(&text);
     if let Some(edited) = crate::json5::sync(text, &original, value)

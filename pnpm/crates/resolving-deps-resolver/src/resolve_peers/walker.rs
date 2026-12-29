@@ -5,6 +5,7 @@
 
 pub(crate) use walk_context::MissingSummary;
 
+pub(super) use peers_from_above::PeerNames;
 pub(super) use snapshot_budget::{
     SnapshotBudget,
     SubtreePaths,
@@ -18,9 +19,11 @@ pub(super) use walk_context::{
     index_peer_provider_children,
 };
 
+pub(super) use cut_providers::CutProviders;
+pub(super) use cut_targets::CycleTable;
+
 pub(crate) use missing_names::{
     MissingNames,
-    children_scc_ids,
     index_missing_names,
 };
 
@@ -41,7 +44,17 @@ mod peer_providers;
 mod canonical_cycles;
 mod child_walk;
 
+mod cut_target_issues;
+mod cut_target_walk;
+mod cut_targets;
+use cut_target_walk::CutTargetState;
+
+mod cut_children;
+mod cut_providers;
+
 mod node_walk;
+mod own_providers;
+mod peers_from_above;
 
 use crate::{
     dependencies_graph::{
@@ -159,12 +172,9 @@ pub(super) struct PeerWalkTraversal {
     /// Canonical back-edge targets realized but not yet walked; the
     /// walk drivers drain this after their direct-dep loops.
     pub(super) pending_canonical_nodes: Vec<NodeId>,
-    /// Set while [`Walker::drain_pending_canonical_nodes`] walks a shared
-    /// back-edge target at importer context: those walks must not emit
-    /// missing-peer issues; every real position reports its own state,
-    /// and an importer-context miss there would demand an auto-install
-    /// the positions do not need.
+    /// Set inside [`Walker::drain_pending_canonical_nodes`].
     in_canonical_drain: bool,
+    cut_targets: CutTargetState,
     pub(super) snapshot_budget: SnapshotBudget,
 }
 
@@ -254,6 +264,7 @@ impl<'tree> Walker<'tree> {
                 visited_in_tree: HashSet::default(),
                 pending_canonical_nodes: Vec::new(),
                 in_canonical_drain: false,
+                cut_targets: CutTargetState::default(),
                 snapshot_budget: SnapshotBudget::default(),
             },
             providers: PeerWalkProviders {
@@ -316,6 +327,7 @@ impl Walker<'_> {
     /// providers at root context, draining the canonical queue after
     /// each.
     fn walk_direct(&mut self, direct: &[DirectDep], root: &RootWalk) {
+        self.plan_cut_only_targets(direct);
         let (own_direct, provider_direct): (Vec<&DirectDep>, Vec<&DirectDep>) = direct
             .iter()
             .partition(|dep| {
@@ -339,6 +351,7 @@ impl Walker<'_> {
         self.drain_pending_canonical_nodes(&root.importer_parents, &root.parent_dep_paths);
         self.resolve_pruned_peer_providers(&provider_direct, &root.context());
         self.drain_pending_canonical_nodes(&root.importer_parents, &root.parent_dep_paths);
+        self.publish_cut_only_issues();
     }
 
     fn importer_direct_dep_paths(

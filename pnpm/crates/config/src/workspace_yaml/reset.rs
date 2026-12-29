@@ -49,6 +49,15 @@ fn reset_node_package_map(config: &mut Config, defaults: &Config, key: &str) -> 
     true
 }
 
+fn reset_age_policy(config: &mut Config, defaults: &Config) {
+    config.minimum_release_age = defaults.minimum_release_age;
+    config.minimum_release_age_strict = defaults.minimum_release_age_strict;
+    config.minimum_release_age_ignore_missing_time =
+        defaults.minimum_release_age_ignore_missing_time;
+    config.minimum_release_age_exclude.clone_from(&defaults.minimum_release_age_exclude);
+    config.minimum_release_age_exclude_prune = defaults.minimum_release_age_exclude_prune;
+}
+
 fn reset_node_linker(config: &mut Config, defaults: &Config, key: &str) -> bool {
     if key != "nodeLinker" {
         return false;
@@ -214,7 +223,7 @@ impl WorkspaceSettings {
             overrides, package_extensions, gh_release_tools, package_configs, minimum_release_age_exclude,
             minimum_release_age_ignore_missing_time, minimum_release_age_strict,
             reference_time,
-            trust_lockfile, trust_policy, trust_policy_exclude, trust_policy_exclude_prune,
+            trust_lockfile, trust_policy, trust_policy_exclude,
             trust_policy_ignore_after, init_author_name, init_author_email, init_author_url,
             init_license, init_version, pm_on_fail, versioning, save_catalog_name, tag,
             save_prefix, tag_version_prefix, pipeline_base, child_concurrency, workspace_concurrency, catalogs,
@@ -245,6 +254,10 @@ impl WorkspaceSettings {
         Sys: EnvVar + GetCurrentDir + GetHomeDir + LinkProbe,
     {
         match key {
+            "agePolicy" => reset_age_policy(config, defaults),
+            "trustPolicyExcludePrune" => {
+                config.unused_trust_policy_exclusions = defaults.unused_trust_policy_exclusions;
+            }
             "macosBackup" => config.macos_backup.clone_from(&defaults.macos_backup),
             "storeDir" => config.reset_store_dir_to_default::<Sys>(base_dir),
             "lockfileDir" => reset_lockfile_dir(config, base_dir),

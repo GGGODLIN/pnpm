@@ -54,6 +54,9 @@ pnpr -c ./pnpr.yaml add-user alice
 pnpr -c ./pnpr.yaml
 ```
 
+Nobody can read or publish the `local` packages until a
+[grant](#granting-access-to-a-hosted-registry) covers the registry.
+
 Relative paths in the config, such as `storage`, `cache`, `osv.path`, and
 `ui.dir`, resolve against the config file's directory. For the bundled config,
 they resolve against the working directory.
@@ -269,10 +272,10 @@ registries:
 | `search` | Opts this upstream into browser-facing search and organization discovery. Defaults to `false`. See [Browsing and discovery](discovery.md). |
 | `minimumReleaseAge` | Hides npm versions published more recently than this interval, such as `3d` or `12h`. A unit is required. `0s` turns it off. See [Minimum release age](#minimum-release-age). |
 | `minimumReleaseAgeExclude` | Packages, or exact versions of them, that `minimumReleaseAge` does not hold back. Uses the syntax of pnpm's [`minimumReleaseAgeExclude`](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude). |
-| `immutableTarballs` | Serve cached npm tarballs using local package metadata regardless of its age. Defaults to `false`. See [Immutable tarballs](#immutable-tarballs). |
+| `trustTarballsAfter` | How long an npm version has to stay published before its cached tarball is served without rechecking the upstream, such as `24h`. A unit is required. `never` always rechecks. Defaults to `24h`. See [Trusted tarballs](#trusted-tarballs). |
 | `cache` | Whether tarballs fetched from this registry are cached locally. Defaults to `true`; `false` streams verified tarballs through a temporary file. With caching on, pnpr computes missing SHA-512 `dist.integrity` values in the background for up to 64 versions per fetched packument. It reuses cached tarballs and retains matching integrities across refreshes. Initial metadata responses may omit these integrities until the work completes. Downloads that need a computed integrity wait for scheduled backfill, up to the upstream `timeout`. Failed pins are retried on the next metadata refresh. Backfill work waits for capacity and retries when metadata changes during a download. At most 256 package jobs can be queued or active. When that limit is reached, metadata still responds, but downloads that need a computed integrity return HTTP 429 until capacity is available. Computing integrities does not extend metadata freshness. |
 
-By default, tarball requests refresh stale package metadata before serving cached bytes.
+Unless [`trustTarballsAfter`](#trusted-tarballs) allows otherwise, tarball requests refresh stale package metadata before serving cached bytes.
 A refresh deletes cached tarballs for versions the upstream removed.
 
 Timeouts while reading a response body do not count toward `maxFails`.
@@ -413,8 +416,7 @@ registries:
   local:
     type: hosted
     packages:
-      '@acme/*':
-        publish: $authenticated
+      '@acme/*': {}
   npmjs:
     type: upstream
     url: https://registry.npmjs.org/
@@ -524,12 +526,16 @@ Subjects:
 
 | Subject | Admits |
 | --- | --- |
-| `$all` | Anyone, authenticated or not. |
+| `$all` | Anyone, authenticated or not. Use it only for packages you intend to make public. |
 | `$authenticated` | Any logged-in user. |
-| `$anonymous` | Callers with no credentials. |
 | `$owners` | The package's owners and the [`auth.admins`](#auth). The first publish of a new name makes the publisher its owner. An npm package's owners are its maintainers. Valid for `publish`, `annotate` and `delete`. |
 | `team:<id>` | The members of the [team](#teams) with that ID. The team must exist. |
 | `<account-id>` | Exactly that account ID. A bare subject is an account ID. |
+
+An unknown `$` subject is refused. If a stored grant already has one, pnpr logs a
+warning that names the grant, and the subject gives nobody access. The other
+subjects of the grant still apply. To fix the grant, replace or remove the
+subject.
 
 How grants are evaluated:
 
@@ -549,21 +555,64 @@ How grants are evaluated:
 
 ### Default grants {#default-grants}
 
-Adding a registry creates a grant named after it, so it serves callers at
-once:
+A new hosted registry gets no grant. Nobody, including the
+[`auth.admins`](#auth), can read it or publish to it until a grant covers it.
+This holds for the `local` registry pnpr stores on first start, for an import,
+and for the [registry admin endpoints](endpoints.md#registry-admin-endpoints).
+A grant on `*` covers new registries too.
+
+Adding an upstream creates a grant named after it:
 
 | Registry | The grant gives |
 | --- | --- |
-| hosted | `$all`: `read`. `$owners`: `publish`, `annotate`. |
 | upstream with `public: true` | `$all`: `read`, `cache`. |
 | other upstream | `$authenticated`: `read`, `cache`. |
 
-The `local` registry pnpr stores on first start gives `read` to
-`$authenticated`, not `$all`. Nobody is given `delete` by default. Change a
-default grant like any other. Removing a registry takes it out of every grant
-and removes a grant left with no registry. Restoring an earlier revision
-creates no default grants, so a removed registry that a restore brings back
-serves nobody until a grant covers it.
+Change a default grant like any other. Removing a registry takes it out of
+every grant and removes a grant left with no registry. So does replacing an
+upstream or a router with a hosted registry of the same name. Restoring an
+earlier revision creates no default grants, so a removed registry that a
+restore brings back serves nobody until a grant covers it.
+
+### Granting access to a hosted registry {#granting-access-to-a-hosted-registry}
+
+Give a private registry's access to a [team](#teams) or to accounts:
+
+```yaml title="grants.yaml"
+grants:
+  local:
+    registries: [local]
+    subjects:
+      team:<team-id>: [read, publish, annotate]
+```
+
+An import replaces every stored grant. Add this one to the file
+[`pnpr grants export`](cli.md#grants) writes and import that file, or create it
+with the [grant endpoints](endpoints.md#grant-endpoints).
+
+`$authenticated` admits every account on the pnpr instance, whatever team it is
+in. Allowing self-registration or adding an identity provider adds accounts to
+it. Use it only for access that is meant for the whole instance.
+
+A `publish` grant to a team or an account covers every package the grant
+covers. To let callers publish new names but only change packages they own,
+give `publish` and `annotate` to `$owners`. `$owners` admits any signed-in
+account to the first publish of a name.
+
+### Auditing existing grants {#auditing-existing-grants}
+
+pnpr never changes a stored grant when it is upgraded, so a hosted registry
+created by a version that gave it default grants keeps them. List the grants
+with [`pnpr grants export`](cli.md#grants) and check each one that names a
+hosted registry or `*`:
+
+- `$all` with `read` makes the packages public.
+- `$authenticated` admits every account on the instance.
+- `$owners` with `publish` lets any signed-in account publish a new name.
+
+Replace the ones that are too wide with team or account grants, using the
+[grant endpoints](endpoints.md#grant-endpoints) or
+[`pnpr grants import`](cli.md#grants).
 
 ### Managing grants {#managing-grants}
 
@@ -623,7 +672,8 @@ On its first start against an empty database, pnpr stores a default set of
 registries:
 
 - `npmjs`, the public npm registry, which is also the `defaultRegistry`;
-- `local`, a hosted registry whose packages only signed-in users may read.
+- `local`, a hosted registry that serves nobody until a [grant](#default-grants)
+  covers it.
 
 pnpr stores the defaults once, as the first revision. When several replicas
 start at the same time, one of them stores the defaults and the others load
@@ -740,7 +790,8 @@ Each record read has a five-second deadline. The registries, the SCIM
 directory, and the browser sessions reload independently:
 
 - If the stored registries cannot be read or loaded, the replica keeps
-  serving the registries it loaded last. When it has not loaded them for
+  serving the registries it loaded last, and grants stored after a newer change to
+  the registries wait until it serves that change. When it has not loaded them for
   60 seconds, or has never loaded them, it answers requests with `503` and the
   error code `ERR_PNPR_REGISTRIES_UNAVAILABLE`, and
   [`/-/ready`](endpoints.md#always-available) fails. The health probes, the
@@ -866,11 +917,34 @@ pnpr returns the upstream error and the next request can retry immediately.
 A package metadata request with `Cache-Control: no-cache` revalidates even a
 fresh packument. Fetching from the upstream requires the `cache` grant.
 
-### Immutable tarballs
+### Trusted tarballs
 
-Set `immutableTarballs: true` on an npm upstream in `registries.yaml` to serve cached tarballs without contacting the upstream when `packumentTtl` expires. This covers tarball filename URLs and `name@version` downloads. zstd responses are served from `name@version` URLs only.
+When `packumentTtl` expires, pnpr refreshes a package's metadata before it serves a cached tarball. It skips the refresh for versions that the upstream still listed 24 hours after they were published. Newer versions are always rechecked, because a malicious version is most likely to be removed soon after it is published.
 
-The setting has no effect with `cache: false`. pnpr needs both the cached archive and local metadata identifying its version and integrity. A cache miss follows the usual lookup. Package metadata requests still use `packumentTtl`. An unpublished version can remain downloadable until a metadata refresh discovers its removal or the archive is evicted.
+Set `trustTarballsAfter` on an npm upstream in `registries.yaml` to change the period. The default is `24h`.
+
+```yaml title="registries.yaml"
+registries:
+  npmjs:
+    type: upstream
+    url: https://registry.npmjs.org/
+    public: true
+    trustTarballsAfter: 72h
+```
+
+| Value | Behavior |
+| --- | --- |
+| An age, such as `72h` | Recheck a version until metadata fetched at least this long after its publish time still lists it. |
+| `0s` | Never recheck a version whose tarball and metadata are cached. |
+| `never` | Always recheck when `packumentTtl` expires. |
+
+The setting covers tarball filename URLs and `name@version` downloads. These cases still follow `packumentTtl`:
+
+- package metadata requests
+- tarballs that are not cached, and every tarball with `cache: false`
+- versions without a publish time in the package's `time` field, unless the age is `0s`
+
+A trusted version stays downloadable after the upstream unpublishes it or starts refusing pnpr's credential. A removal takes effect once a metadata request discovers it or the archive is evicted.
 
 ## `maxTarballSize`
 

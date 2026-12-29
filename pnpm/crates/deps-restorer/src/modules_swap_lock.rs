@@ -1,3 +1,7 @@
+use pnpm_reporter::{
+    Reporter,
+    emit_global_warning,
+};
 use std::{
     io,
     path::{
@@ -41,6 +45,7 @@ const ABANDONED_AFTER: Duration = Duration::from_hours(2);
 #[derive(Debug)]
 pub struct ModulesSwapLock {
     modules_dir: PathBuf,
+    warn: fn(&str),
     state: Mutex<State>,
 }
 
@@ -56,8 +61,12 @@ enum State {
 
 impl ModulesSwapLock {
     #[must_use]
-    pub fn new(modules_dir: PathBuf) -> Self {
-        ModulesSwapLock { modules_dir, state: Mutex::new(State::Free) }
+    pub fn new<Reporter: self::Reporter>(modules_dir: PathBuf) -> Self {
+        ModulesSwapLock {
+            modules_dir,
+            warn: emit_global_warning::<Reporter>,
+            state: Mutex::new(State::Free),
+        }
     }
 
     /// Take the lock unless this install already holds it or already
@@ -66,7 +75,7 @@ impl ModulesSwapLock {
     pub fn hold(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*state, State::Free) {
-            *state = match acquire(&self.modules_dir) {
+            *state = match acquire(&self.modules_dir, self.warn, WAIT) {
                 Some(lock) => State::Held { _lock: lock },
                 None => State::Unserialized,
             };
@@ -85,17 +94,16 @@ impl ModulesSwapLock {
     }
 }
 
-fn acquire(modules_dir: &Path) -> Option<pnpm_fs::DirLock> {
-    let acquired = lock_path(modules_dir)
-        .and_then(|lock_path| pnpm_fs::DirLock::acquire(lock_path, WAIT, ABANDONED_AFTER));
-    match acquired {
+/// Take the lock for `modules_dir`, waiting up to `wait` and warning about
+/// a wait or a timeout.
+fn acquire(modules_dir: &Path, warn: fn(&str), wait: Duration) -> Option<pnpm_fs::DirLock> {
+    match wait_for_lock(modules_dir, warn, wait) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
-            tracing::debug!(
-                target: "pnpm::import_indexed_dir",
-                ?modules_dir,
-                "timed out waiting for the modules swap lock; replacing packages unserialized",
-            );
+            warn(&format!(
+                "Timed out waiting for another pnpm process to finish replacing packages in {}. Continuing without waiting.",
+                displayed(modules_dir),
+            ));
             None
         }
         Err(error) => {
@@ -108,6 +116,29 @@ fn acquire(modules_dir: &Path) -> Option<pnpm_fs::DirLock> {
             None
         }
     }
+}
+
+fn wait_for_lock(
+    modules_dir: &Path,
+    warn: fn(&str),
+    wait: Duration,
+) -> io::Result<Option<pnpm_fs::DirLock>> {
+    let lock_path = lock_path(modules_dir)?;
+    let warn_about_wait = || {
+        warn(&format!(
+            "Waiting for another pnpm process to finish replacing packages in {}",
+            displayed(modules_dir),
+        ));
+    };
+    pnpm_fs::announce_lock_wait(wait, warn_about_wait, |wait| {
+        pnpm_fs::DirLock::acquire_user_lock(lock_path.clone(), wait, ABANDONED_AFTER)
+    })
+}
+
+/// `modules_dir` as a warning shows it. A project chooses the path, so it
+/// may hold terminal control characters.
+fn displayed(modules_dir: &Path) -> String {
+    pnpm_text_sanitize::sanitize_inline(&modules_dir.display().to_string()).into_owned()
 }
 
 /// The lock file standing for `modules_dir` in the per-user lock

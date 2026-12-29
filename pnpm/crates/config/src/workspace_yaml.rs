@@ -27,6 +27,7 @@ pub(crate) use readable::{
     read_readable_settings,
     select_settings,
 };
+pub use release_policies::TrustSettings;
 pub(crate) use sections::deserialize_tools;
 pub use sections::{
     AllowBuild,
@@ -495,6 +496,7 @@ mod env;
 mod environment_values;
 
 mod apply;
+mod release_policies;
 
 mod resolved;
 
